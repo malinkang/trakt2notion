@@ -45,6 +45,21 @@ class WatchHistoryNotion(NotionHelper):
             return row["id"]
         return self.create_page(self._parent(source_id, None), properties, icon=image, cover=image)["id"]
 
+    @staticmethod
+    def _has_image(row):
+        """Return whether a Notion page already has an external icon or cover."""
+        if not isinstance(row, dict):
+            return False
+        for key in ("icon", "cover"):
+            value = row.get(key)
+            if isinstance(value, dict) and value.get("type") == "external":
+                external = value.get("external") or {}
+                if external.get("url"):
+                    return True
+            elif isinstance(value, str) and value:
+                return True
+        return False
+
     def find_play(self, play_id):
         return self._find(self.history_id, {"property": "ID", "number": {"equals": play_id}})
 
@@ -56,9 +71,11 @@ class WatchHistoryNotion(NotionHelper):
             {"property": "类型", "select": {"equals": kind}},
         ]})
         title = media.get("title") or f"Trakt {trakt_id}"
-        if row and not full:
+        if row and not full and self._has_image(row):
             return row["id"], title
         details = get_details(ids.get("tmdb")) or {}
+        if row and not full and not details.get("poster_url"):
+            return row["id"], title
         title = details.get("title") or title
         raw = {
             "标题": title,
@@ -86,9 +103,11 @@ class WatchHistoryNotion(NotionHelper):
             {"property": "集", "number": {"equals": number}},
         ]})
         label = f"{title} S{season:02d}E{number:02d}"
-        if row and not full:
+        if row and not full and self._has_image(row):
             return row["id"], label
         details = get_details(season, number) or {}
+        if row and not full and not details.get("still_url"):
+            return row["id"], label
         raw = {
             "标题": details.get("title") or episode.get("title") or label,
             "季": season,
@@ -125,6 +144,49 @@ def sync_watch_history(sync, progress=None):
     stats = {"total": len(plays), "created": 0, "existing": 0}
     media_pages = {}
     episode_pages = {}
+    show_details_cache = {}
+
+    def ensure_media(media_type, media, ids):
+        media_key = (media_type, ids["trakt"])
+        if media_key in media_pages:
+            return media_key, media_pages[media_key]
+        if media_type == "movie":
+            kind, url_kind, details = "电影", "movies", sync.tmdb_helper.get_movie_details
+        else:
+            kind, url_kind = "剧集", "shows"
+            show_details = sync.tmdb_helper.get_show_details(ids.get("tmdb"), ids.get("imdb")) or {}
+            show_details_cache[media_key] = show_details
+            details = lambda _tmdb_id, show_details=show_details: show_details
+        media_pages[media_key] = notion.save_media(
+            kind,
+            media,
+            sync._trakt_url(url_kind, ids.get("slug")),
+            details,
+            full,
+        )
+        return media_key, media_pages[media_key]
+
+    def ensure_episode(media_key, media_id, label, ids, episode):
+        episode_key = (media_id, episode["season"], episode["number"])
+        if episode_key not in episode_pages:
+            url = sync._episode_url(ids.get("slug"), episode["season"], episode["number"])
+            show_details = show_details_cache.get(media_key) or {}
+            show_tmdb_id = show_details.get("tmdb_id") or ids.get("tmdb")
+            episode_pages[episode_key] = notion.save_episode(
+                episode,
+                media_id,
+                label,
+                url,
+                lambda season, number: sync.tmdb_helper.get_episode_details(
+                    show_tmdb_id,
+                    season,
+                    number,
+                    show_imdb_id=ids.get("imdb"),
+                ),
+                full,
+            )
+        return episode_pages[episode_key]
+
     seen_play_ids = set()
     for play, media_type in plays:
         if policy.is_trial and policy.remaining("history") <= 0:
@@ -144,29 +206,17 @@ def sync_watch_history(sync, progress=None):
         if existing_play:
             stats["existing"] += 1
             if not full:
+                if media_type == "show":
+                    media_key, (media_id, label) = ensure_media(media_type, media, ids)
+                    ensure_episode(media_key, media_id, label, ids, episode)
                 continue
         item_id = f"history:{play_id}"
         if not existing_play and not policy.can_create("history", item_id):
             continue
-        media_key = (media_type, ids["trakt"])
-        if media_key not in media_pages:
-            if media_type == "movie":
-                kind, url_kind, details = "电影", "movies", sync.tmdb_helper.get_movie_details
-            else:
-                kind, url_kind, details = "剧集", "shows", sync.tmdb_helper.get_show_details
-            media_pages[media_key] = notion.save_media(kind, media, sync._trakt_url(url_kind, ids.get("slug")), details, full)
-        media_id, label = media_pages[media_key]
+        media_key, (media_id, label) = ensure_media(media_type, media, ids)
         episode_id = None
         if media_type == "show":
-            episode_key = (media_id, episode["season"], episode["number"])
-            if episode_key not in episode_pages:
-                url = sync._episode_url(ids.get("slug"), episode["season"], episode["number"])
-                episode_pages[episode_key] = notion.save_episode(
-                    episode, media_id, label, url,
-                    lambda season, number: sync.tmdb_helper.get_episode_details(ids.get("tmdb"), season, number),
-                    full,
-                )
-            episode_id, label = episode_pages[episode_key]
+            episode_id, label = ensure_episode(media_key, media_id, label, ids, episode)
         if existing_play:
             continue
         page_id = notion.save_play(play_id, watched_at, label, media_id, episode_id)

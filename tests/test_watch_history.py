@@ -53,3 +53,54 @@ class WatchHistoryTests(TestCase):
         self.assertEqual(properties["影视"], {"relation": [{"id": "media-page"}]})
         self.assertEqual(properties["单集"], {"relation": [{"id": "episode-page"}]})
         self.assertEqual(notion.get_date_relation.call_args.args[1].to_date_string(), "2026-12-01")
+
+    def test_existing_episode_without_image_is_enriched(self):
+        notion = WatchHistoryNotion.__new__(WatchHistoryNotion)
+        notion.episode_id = "episode"
+        notion._property_types = {"episode": {
+            "标题": "title", "影视": "relation", "季": "number", "集": "number",
+            "简介": "rich_text", "片长": "number", "TMDB": "url", "Trakt": "url",
+        }}
+        notion.upload_to_notion = False
+        notion._image_cache = {}
+        notion._find = Mock(return_value={"id": "episode-page", "icon": None, "cover": None})
+        notion.update_page = Mock()
+
+        page_id, label = notion.save_episode(
+            {"season": 1, "number": 2, "title": "原始标题"},
+            "show-page",
+            "剧集",
+            "https://trakt.tv/shows/show/seasons/1/episodes/2",
+            lambda season, number: {
+                "title": "TMDB 标题",
+                "still_url": "https://image.tmdb.org/t/p/original/still.jpg",
+                "overview": "简介",
+                "runtime": 42,
+                "tmdb_url": "https://www.themoviedb.org/tv/1/season/1/episode/2",
+            },
+            False,
+        )
+
+        self.assertEqual((page_id, label), ("episode-page", "剧集 S01E02"))
+        self.assertEqual(notion.update_page.call_args.kwargs["icon"], "https://image.tmdb.org/t/p/original/still.jpg")
+        self.assertEqual(notion.update_page.call_args.kwargs["cover"], "https://image.tmdb.org/t/p/original/still.jpg")
+
+    def test_existing_show_play_backfills_episode_before_skipping_history(self):
+        sync = TraktSync.__new__(TraktSync)
+        sync.sync_mode = "incremental"
+        sync.sync_policy = Mock(is_trial=False)
+        sync.notion_helper = notion = Mock()
+        sync.tmdb_helper = Mock()
+        notion.find_play.return_value = {"id": "history-page"}
+        notion.save_media.return_value = ("show-page", "剧集")
+        notion.save_episode.return_value = ("episode-page", "剧集 S01E02")
+        sync.fetch_history = Mock(side_effect=[[], [{
+            "id": 1,
+            "watched_at": "2026-11-30T10:00:00Z",
+            "show": {"title": "剧集", "ids": {"trakt": 8, "slug": "show", "imdb": "tt1234567"}},
+            "episode": {"season": 1, "number": 2},
+        }]])
+
+        self.assertEqual(sync_watch_history(sync), {"total": 1, "created": 0, "existing": 1})
+        self.assertEqual(notion.save_episode.call_count, 1)
+        notion.save_play.assert_not_called()

@@ -8,6 +8,7 @@ from notionhub.log import log, sync_notification
 from notionhub.sync_policy import current_sync_policy
 from trakt2notion.notion_helper import NotionHelper
 from trakt2notion.tmdb_helper import TMDBHelper
+from trakt2notion.watch_history import WatchHistoryNotion, sync_watch_history
 
 
 DEFAULT_TRAKT_CLIENT_ID = "95e9b98a7a84ddda7e4a47f909162a68293234c15ec96a0887ce9a6688e6f032"
@@ -48,7 +49,11 @@ class TraktSync:
 
         self._setup_notion_env(config.get("notion") or {})
 
-        self.notion_helper = NotionHelper()
+        self.notion_helper = (
+            WatchHistoryNotion()
+            if os.getenv("MEDIA_DATA_SOURCE_ID") or os.getenv("WATCH_HISTORY_DATA_SOURCE_ID")
+            else NotionHelper()
+        )
         self.tmdb_helper = TMDBHelper(api_key=self.tmdb_api_key, access_token=self.tmdb_access_token)
         self.headers = {
             "Content-Type": "application/json",
@@ -80,6 +85,10 @@ class TraktSync:
         self._set_env_if_value("SHOW_DATA_SOURCE_ID", notion_config.get("show_data_source_id"))
         self._set_env_if_value("EPISODE_DATA_SOURCE_ID", notion_config.get("episode_data_source_id"))
         self._set_env_if_value("NOTION_PAGE", notion_config.get("duplicated_template_id") or notion_config.get("page_id"))
+        self._set_env_if_value("MEDIA_DATA_SOURCE_ID", notion_config.get("media_data_source_id"))
+        self._set_env_if_value("WATCH_HISTORY_DATA_SOURCE_ID", notion_config.get("watch_history_data_source_id"))
+        for period in ("day", "week", "month", "year", "all"):
+            self._set_env_if_value(f"{period.upper()}_DATA_SOURCE_ID", notion_config.get(f"{period}_data_source_id"))
 
     def _get_access_token(self, config):
         token_data = config.get("token") or config.get("trakt") or {}
@@ -306,6 +315,11 @@ class TraktSync:
 
     def run(self, progress=None):
         log(f"开始同步 Trakt，当前模式：{'全量同步' if self.is_full_sync() else '增量同步'}。")
+        if isinstance(self.notion_helper, WatchHistoryNotion):
+            stats = sync_watch_history(self, progress)
+            if progress:
+                progress.flush()
+            return {"history": stats}
         movie_stats = self.sync_movies(progress=progress)
         show_stats = self.sync_shows(progress=progress)
         if progress:
@@ -331,17 +345,22 @@ if __name__ == "__main__":
         if not sync.sync_policy.is_trial:
             refresh_heatmap_after_sync(sync.notion_helper)
         sync.sync_policy.write_report(status="success")
-        notification.set_summary(
-            "同步了 {movies} 条电影历史，新增 {new_movies} 部电影，更新 {updated_movies} 部电影；"
-            "同步了 {episodes} 条剧集历史，新增 {new_shows} 部剧集，更新 {updated_shows} 部剧集，"
-            "新增 {new_episodes} 集，更新 {updated_episodes} 集".format(
-                movies=stats["movies"]["total"],
-                new_movies=stats["movies"]["created"],
-                updated_movies=stats["movies"].get("updated", 0),
-                episodes=stats["shows"]["total"],
-                new_shows=stats["shows"]["shows_created"],
-                updated_shows=stats["shows"].get("shows_updated", 0),
-                new_episodes=stats["shows"]["episodes_created"],
-                updated_episodes=stats["shows"].get("episodes_updated", 0),
+        if "history" in stats:
+            notification.set_summary(
+                "读取 {total} 条 Trakt 观看记录，新增 {created} 条，已存在 {existing} 条".format(**stats["history"])
             )
-        )
+        else:
+            notification.set_summary(
+                "同步了 {movies} 条电影历史，新增 {new_movies} 部电影，更新 {updated_movies} 部电影。"
+                "同步了 {episodes} 条剧集历史，新增 {new_shows} 部剧集，更新 {updated_shows} 部剧集，"
+                "新增 {new_episodes} 集，更新 {updated_episodes} 集".format(
+                    movies=stats["movies"]["total"],
+                    new_movies=stats["movies"]["created"],
+                    updated_movies=stats["movies"].get("updated", 0),
+                    episodes=stats["shows"]["total"],
+                    new_shows=stats["shows"]["shows_created"],
+                    updated_shows=stats["shows"].get("shows_updated", 0),
+                    new_episodes=stats["shows"]["episodes_created"],
+                    updated_episodes=stats["shows"].get("episodes_updated", 0),
+                )
+            )

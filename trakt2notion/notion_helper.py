@@ -16,11 +16,8 @@ from notionhub.sync_policy import current_sync_policy
 
 
 class NotionHelper(NotionHelperBase):
-    def __init__(self):
+    def __init__(self, *, legacy_template=True):
         super().__init__()
-        self.movie_database_id, self.movie_data_source_id = self._resolve_ids("MOVIE")
-        self.show_database_id, self.show_data_source_id = self._resolve_ids("SHOW")
-        self.episode_database_id, self.episode_data_source_id = self._resolve_ids("EPISODE")
         self._property_types = {}
         self._image_cache = {}
         self.upload_to_notion = current_sync_policy().allows("media") and str(
@@ -31,6 +28,11 @@ class NotionHelper(NotionHelperBase):
             "yes",
             "on",
         )
+        if not legacy_template:
+            return
+        self.movie_database_id, self.movie_data_source_id = self._resolve_ids("MOVIE")
+        self.show_database_id, self.show_data_source_id = self._resolve_ids("SHOW")
+        self.episode_database_id, self.episode_data_source_id = self._resolve_ids("EPISODE")
 
         # Mapping names to IDs if NOTION_PAGE is provided
         notion_page = os.getenv("NOTION_PAGE")

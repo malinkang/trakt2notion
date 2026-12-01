@@ -5,10 +5,11 @@ from trakt2notion.tmdb_helper import TMDBHelper
 
 
 class _Response:
-    def __init__(self, payload, status_code=200):
+    def __init__(self, payload=None, status_code=200, text=None):
         self._payload = payload
         self.status_code = status_code
         self.ok = 200 <= status_code < 300
+        self.text = text or ""
 
     def json(self):
         return self._payload
@@ -45,3 +46,39 @@ class TMDBHelperTests(TestCase):
 
         self.assertEqual(details["tmdb_id"], 1399)
         self.assertEqual(details["tmdb_url"], "https://www.themoviedb.org/tv/1399")
+
+    @patch("trakt2notion.tmdb_helper.requests.get")
+    def test_episode_details_fall_back_to_public_tmdb_page_without_api_key(self, request_get):
+        request_get.return_value = _Response(text='''
+            <meta property="og:title" content="凛冬将至">
+            <meta property="og:description" content="简介">
+            <meta property="og:image" content="https://media.themoviedb.org/t/p/w780/still.jpg">
+            <meta property="og:url" content="https://www.themoviedb.org/tv/1399/season/1/episode/1">
+            <div class="card" data-url="/tv/1399/season/1/episode/1?language=zh-CN">
+              <img src="https://media.themoviedb.org/t/p/w227/still.jpg">
+              <div class="episode_title"><h3><a>凛冬将至</a></h3></div>
+              <div class="overview"><p>简介</p></div>
+              <span class="runtime">1h 2m</span>
+            </div>
+        ''')
+        helper = TMDBHelper()
+
+        details = helper.get_episode_details(1399, 1, 1)
+
+        self.assertEqual(details["title"], "凛冬将至")
+        self.assertEqual(details["overview"], "简介")
+        self.assertEqual(details["runtime"], 62)
+        self.assertEqual(details["still_url"], "https://image.tmdb.org/t/p/original/still.jpg")
+        self.assertEqual(request_get.call_args.args[0], "https://www.themoviedb.org/tv/1399/season/1/episode/1")
+
+    @patch("trakt2notion.tmdb_helper.requests.get")
+    def test_show_details_fall_back_to_public_tmdb_page_without_api_key(self, request_get):
+        request_get.return_value = _Response(text='''
+            <meta property="og:title" content="权力的游戏">
+            <meta property="og:image" content="https://media.themoviedb.org/t/p/w500/poster.jpg">
+        ''')
+
+        details = TMDBHelper().get_show_details(1399)
+
+        self.assertEqual(details["title"], "权力的游戏")
+        self.assertEqual(details["poster_url"], "https://image.tmdb.org/t/p/original/poster.jpg")

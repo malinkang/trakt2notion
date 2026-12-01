@@ -1,5 +1,8 @@
 import os
+import re
 from functools import lru_cache
+from html import unescape
+from urllib.parse import urlsplit
 
 import requests
 from notionhub.log import log
@@ -12,6 +15,7 @@ class TMDBHelper:
         self.api_key = api_key or os.getenv("TMDB_API_KEY")
         self.access_token = access_token or os.getenv("TMDB_ACCESS_TOKEN")
         self.base_url = os.getenv("TMDB_API", "https://api.themoviedb.org/3").rstrip("/")
+        self.web_base_url = os.getenv("TMDB_WEB", "https://www.themoviedb.org").rstrip("/")
         self.language = os.getenv("TMDB_LANG", "zh-CN")
         self.image_base = os.getenv("TMDB_IMAGE_BASE", "https://image.tmdb.org/t/p/original").rstrip("/")
 
@@ -58,6 +62,107 @@ class TMDBHelper:
             log(f"TMDb 请求异常: path={path} error={exc}")
             return None
 
+    def _get_html(self, path, params=None, timeout=20):
+        query = {"language": self.language}
+        if params:
+            query.update(params)
+        try:
+            response = requests.get(
+                f"{self.web_base_url}{path}",
+                params=query,
+                headers={
+                    "Accept": "text/html,application/xhtml+xml",
+                    "User-Agent": "NotionHub Trakt sync",
+                },
+                timeout=timeout,
+            )
+            if not response.ok:
+                log(f"TMDb 页面请求失败: path={path} status={response.status_code}")
+                return None
+            return response.text or ""
+        except Exception as exc:
+            log(f"TMDb 页面请求异常: path={path} error={exc}")
+            return None
+
+    @staticmethod
+    def _web_meta(document):
+        values = {}
+        for tag in re.findall(r"<meta\b[^>]*>", document or "", re.IGNORECASE):
+            property_match = re.search(r"\bproperty=[\"']([^\"']+)[\"']", tag, re.IGNORECASE)
+            content_match = re.search(r"\bcontent=[\"']([^\"']*)[\"']", tag, re.IGNORECASE)
+            if property_match and content_match:
+                values[property_match.group(1).lower()] = unescape(content_match.group(1)).strip()
+        return values
+
+    def _web_image_url(self, url):
+        if not url:
+            return None
+        path = urlsplit(url).path
+        match = re.search(r"/t/p/[^/]+/(.+)$", path)
+        return self._image_url(match.group(1)) if match else url
+
+    @staticmethod
+    def _strip_html(value):
+        return unescape(re.sub(r"<[^>]+>", "", value or "")).replace("\xa0", " ").strip()
+
+    @staticmethod
+    def _runtime_minutes(value):
+        text = str(value or "")
+        hours = re.search(r"(\d+)\s*h", text, re.IGNORECASE)
+        minutes = re.search(r"(\d+)\s*m", text, re.IGNORECASE)
+        if not hours and not minutes:
+            return None
+        return (int(hours.group(1)) * 60 if hours else 0) + (int(minutes.group(1)) if minutes else 0)
+
+    def _get_show_details_from_web(self, tmdb_id):
+        document = self._get_html(f"/tv/{int(tmdb_id)}")
+        if not document:
+            return None
+        meta = self._web_meta(document)
+        return {
+            "title": meta.get("og:title"),
+            "original_title": None,
+            "overview": meta.get("og:description"),
+            "poster_url": self._web_image_url(meta.get("og:image")),
+            "genres": [],
+            "status": None,
+            "first_air_date": None,
+            "tmdb_id": int(tmdb_id),
+            "tmdb_url": f"https://www.themoviedb.org/tv/{int(tmdb_id)}",
+        }
+
+    def _get_episode_details_from_web(self, show_tmdb_id, season_number, episode_number):
+        path = f"/tv/{int(show_tmdb_id)}/season/{int(season_number)}/episode/{int(episode_number)}"
+        document = self._get_html(path)
+        if not document:
+            return None
+        meta = self._web_meta(document)
+        marker = f"/season/{int(season_number)}/episode/{int(episode_number)}"
+        marker_index = document.find(marker)
+        card_start = document.rfind('<div class="card"', 0, marker_index) if marker_index >= 0 else -1
+        next_card = document.find('<div class="card"', marker_index + len(marker)) if marker_index >= 0 else -1
+        card = document[card_start:next_card if next_card >= 0 else None] if card_start >= 0 else document
+        title_match = re.search(
+            r'<div class="episode_title".*?<h3[^>]*>.*?<a[^>]*>(.*?)</a>',
+            card,
+            re.IGNORECASE | re.DOTALL,
+        )
+        overview_match = re.search(
+            r'<div class="overview".*?<p>(.*?)</p>',
+            card,
+            re.IGNORECASE | re.DOTALL,
+        )
+        image_match = re.search(r'<img[^>]+src="([^"]+)"', card, re.IGNORECASE)
+        runtime_match = re.search(r'<span class="runtime">\s*([^<]+)', card, re.IGNORECASE)
+        return {
+            "title": meta.get("og:title") or self._strip_html(title_match.group(1) if title_match else None),
+            "overview": meta.get("og:description") or self._strip_html(overview_match.group(1) if overview_match else None),
+            "still_url": self._web_image_url(meta.get("og:image") or (image_match.group(1) if image_match else None)),
+            "runtime": self._runtime_minutes(runtime_match.group(1) if runtime_match else None),
+            "air_date": None,
+            "tmdb_url": meta.get("og:url") or f"https://www.themoviedb.org{path}",
+        }
+
     @lru_cache(maxsize=512)
     def get_movie_details(self, tmdb_id):
         if not tmdb_id:
@@ -101,6 +206,8 @@ class TMDBHelper:
             results = (data or {}).get("tv_results") or []
             data = results[0] if results else None
         if not data:
+            if tmdb_id:
+                return self._get_show_details_from_web(tmdb_id)
             return None
         resolved_tmdb_id = data.get("id") or requested_tmdb_id
         if not resolved_tmdb_id:
@@ -134,7 +241,7 @@ class TMDBHelper:
             return None
         data = self._get_json(f"/tv/{resolved_show_tmdb_id}/season/{season_number}/episode/{episode_number}")
         if not data:
-            return None
+            return self._get_episode_details_from_web(resolved_show_tmdb_id, season_number, episode_number)
         runtime = data.get("runtime")
         if runtime is None and os.getenv("TMDB_DEFAULT_EPISODE_RUNTIME"):
             try:

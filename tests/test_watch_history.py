@@ -85,6 +85,27 @@ class WatchHistoryTests(TestCase):
         self.assertEqual(notion.update_page.call_args.kwargs["icon"], "https://image.tmdb.org/t/p/original/still.jpg")
         self.assertEqual(notion.update_page.call_args.kwargs["cover"], "https://image.tmdb.org/t/p/original/still.jpg")
 
+    def test_existing_movie_without_image_is_enriched(self):
+        notion = WatchHistoryNotion.__new__(WatchHistoryNotion)
+        notion.media_id = "media"
+        notion._find = Mock(return_value={"id": "movie-page", "icon": None, "cover": None})
+        notion._save = Mock(return_value="movie-page")
+
+        page_id, title = notion.save_media(
+            "电影",
+            {"title": "电影", "ids": {"trakt": 8, "tmdb": 752}},
+            "https://trakt.tv/movies/movie",
+            lambda tmdb_id: {
+                "title": "电影（中文）",
+                "poster_url": "https://image.tmdb.org/t/p/original/poster.jpg",
+                "overview": "简介",
+            },
+            False,
+        )
+
+        self.assertEqual((page_id, title), ("movie-page", "电影（中文）"))
+        self.assertEqual(notion._save.call_args.args[-1], "https://image.tmdb.org/t/p/original/poster.jpg")
+
     def test_existing_show_play_backfills_episode_before_skipping_history(self):
         sync = TraktSync.__new__(TraktSync)
         sync.sync_mode = "incremental"

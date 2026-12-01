@@ -206,8 +206,8 @@ def sync_watch_history(sync, progress=None):
         if existing_play:
             stats["existing"] += 1
             if not full:
+                media_key, (media_id, label) = ensure_media(media_type, media, ids)
                 if media_type == "show":
-                    media_key, (media_id, label) = ensure_media(media_type, media, ids)
                     ensure_episode(media_key, media_id, label, ids, episode)
                 continue
         item_id = f"history:{play_id}"

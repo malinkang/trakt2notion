@@ -1,5 +1,6 @@
 import os
 import re
+import time
 from functools import lru_cache
 from html import unescape
 from urllib.parse import urlsplit
@@ -66,23 +67,33 @@ class TMDBHelper:
         query = {"language": self.language}
         if params:
             query.update(params)
-        try:
-            response = requests.get(
-                f"{self.web_base_url}{path}",
-                params=query,
-                headers={
-                    "Accept": "text/html,application/xhtml+xml",
-                    "User-Agent": "NotionHub Trakt sync",
-                },
-                timeout=timeout,
-            )
-            if not response.ok:
-                log(f"TMDb 页面请求失败: path={path} status={response.status_code}")
+        for attempt in range(4):
+            try:
+                response = requests.get(
+                    f"{self.web_base_url}{path}",
+                    params=query,
+                    headers={
+                        "Accept": "text/html,application/xhtml+xml",
+                        "User-Agent": "NotionHub Trakt sync",
+                    },
+                    timeout=timeout,
+                )
+                if response.status_code == 429 and attempt < 3:
+                    retry_after = (response.headers or {}).get("Retry-After")
+                    try:
+                        delay = max(1, min(30, int(retry_after))) if retry_after else 5 * (attempt + 1)
+                    except (TypeError, ValueError):
+                        delay = 5 * (attempt + 1)
+                    time.sleep(delay)
+                    continue
+                if not response.ok:
+                    log(f"TMDb 页面请求失败: path={path} status={response.status_code}")
+                    return None
+                return response.text or ""
+            except Exception as exc:
+                log(f"TMDb 页面请求异常: path={path} error={exc}")
                 return None
-            return response.text or ""
-        except Exception as exc:
-            log(f"TMDb 页面请求异常: path={path} error={exc}")
-            return None
+        return None
 
     @staticmethod
     def _web_meta(document):

@@ -5,11 +5,12 @@ from trakt2notion.tmdb_helper import TMDBHelper
 
 
 class _Response:
-    def __init__(self, payload=None, status_code=200, text=None):
+    def __init__(self, payload=None, status_code=200, text=None, headers=None):
         self._payload = payload
         self.status_code = status_code
         self.ok = 200 <= status_code < 300
         self.text = text or ""
+        self.headers = headers or {}
 
     def json(self):
         return self._payload
@@ -82,3 +83,16 @@ class TMDBHelperTests(TestCase):
 
         self.assertEqual(details["title"], "权力的游戏")
         self.assertEqual(details["poster_url"], "https://image.tmdb.org/t/p/original/poster.jpg")
+
+    @patch("trakt2notion.tmdb_helper.time.sleep")
+    @patch("trakt2notion.tmdb_helper.requests.get")
+    def test_public_tmdb_page_retries_rate_limits(self, request_get, sleep):
+        request_get.side_effect = [
+            _Response(status_code=429, headers={"Retry-After": "2"}),
+            _Response(text='<meta property="og:title" content="凛冬将至">'),
+        ]
+
+        details = TMDBHelper().get_episode_details(1399, 1, 1)
+
+        self.assertEqual(details["title"], "凛冬将至")
+        sleep.assert_called_once_with(2)

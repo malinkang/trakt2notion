@@ -96,3 +96,17 @@ class TMDBHelperTests(TestCase):
 
         self.assertEqual(details["title"], "凛冬将至")
         sleep.assert_called_once_with(2)
+
+    @patch("trakt2notion.tmdb_helper.requests.get")
+    def test_movie_details_fall_back_to_public_tmdb_page_without_api_key(self, request_get):
+        request_get.return_value = _Response(text='''
+            <meta property="og:title" content="电影">
+            <meta property="og:description" content="电影简介">
+            <meta property="og:image" content="https://media.themoviedb.org/t/p/w500/poster.jpg">
+        ''')
+
+        details = TMDBHelper().get_movie_details(123)
+
+        self.assertEqual(details["title"], "电影")
+        self.assertEqual(details["overview"], "电影简介")
+        self.assertEqual(details["poster_url"], "https://image.tmdb.org/t/p/original/poster.jpg")

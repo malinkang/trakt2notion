@@ -142,6 +142,23 @@ class TMDBHelper:
             "tmdb_url": f"https://www.themoviedb.org/tv/{int(tmdb_id)}",
         }
 
+    def _get_movie_details_from_web(self, tmdb_id):
+        document = self._get_html(f"/movie/{int(tmdb_id)}")
+        if not document:
+            return None
+        meta = self._web_meta(document)
+        return {
+            "title": meta.get("og:title"),
+            "original_title": None,
+            "overview": meta.get("og:description"),
+            "poster_url": self._web_image_url(meta.get("og:image")),
+            "genres": [],
+            "runtime": None,
+            "release_date": None,
+            "released": None,
+            "tmdb_url": f"https://www.themoviedb.org/movie/{int(tmdb_id)}",
+        }
+
     def _get_episode_details_from_web(self, show_tmdb_id, season_number, episode_number):
         path = f"/tv/{int(show_tmdb_id)}/season/{int(season_number)}/episode/{int(episode_number)}"
         document = self._get_html(path)
@@ -180,7 +197,7 @@ class TMDBHelper:
             return None
         data = self._get_json(f"/movie/{int(tmdb_id)}")
         if not data:
-            return None
+            return self._get_movie_details_from_web(tmdb_id)
         return {
             "title": data.get("title") or data.get("original_title"),
             "original_title": data.get("original_title"),

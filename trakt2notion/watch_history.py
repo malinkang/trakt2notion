@@ -1,7 +1,30 @@
 import pendulum
 from notionhub.log import log
+from notionhub.utils import get_property_value
 
 from trakt2notion.notion_helper import NotionHelper
+
+
+def _title_parts(page):
+    title = (page.get("properties") or {}).get("标题", {}).get("title") or []
+    return [item.get("plain_text", (item.get("text") or {}).get("content", "")) for item in title]
+
+
+def _title_property(parts):
+    return {"title": [{"type": "text", "text": {"content": part}} for part in parts if part]}
+
+
+def _copyable_icon(page):
+    icon = page.get("icon") or {}
+    kind = icon.get("type")
+    value = icon.get(kind)
+    if kind == "emoji" and value:
+        return {"type": kind, kind: value}
+    # Notion-hosted files only expose expiring download URLs.
+    fields = {"external": ("url",), "custom_emoji": ("id",), "icon": ("name", "color")}.get(kind)
+    if fields and value and value.get(fields[0]):
+        return {"type": kind, kind: {field: value[field] for field in fields if field in value}}
+    return None
 
 
 class WatchHistoryNotion(NotionHelper):
@@ -41,9 +64,8 @@ class WatchHistoryNotion(NotionHelper):
         properties = self._build_properties(source_id, None, raw)
         image = self._prepare_image_url(image_url)
         if row:
-            self.update_page(row["id"], properties, icon=image, cover=image)
-            return row["id"]
-        return self.create_page(self._parent(source_id, None), properties, icon=image, cover=image)["id"]
+            return self.update_page(row["id"], properties, icon=image, cover=image)
+        return self.create_page(self._parent(source_id, None), properties, icon=image, cover=image)
 
     @staticmethod
     def _has_image(row):
@@ -71,11 +93,11 @@ class WatchHistoryNotion(NotionHelper):
             {"property": "类型", "select": {"equals": kind}},
         ]})
         title = media.get("title") or f"Trakt {trakt_id}"
-        if row and not full and self._has_image(row):
-            return row["id"], title
+        if row and not full and (row.get("icon") or self._has_image(row)):
+            return row
         details = get_details(ids.get("tmdb")) or {}
         if row and not full and not details.get("poster_url"):
-            return row["id"], title
+            return row
         title = details.get("title") or title
         raw = {
             "标题": title,
@@ -92,8 +114,7 @@ class WatchHistoryNotion(NotionHelper):
             "剧集状态": details.get("status") if kind == "剧集" else None,
             "状态": ("看过" if kind == "电影" else "在看") if not row else None,
         }
-        page_id = self._save(self.media_id, row, raw, details.get("poster_url"))
-        return page_id, title
+        return self._save(self.media_id, row, raw, details.get("poster_url"))
 
     def save_episode(self, episode, media_id, title, url, get_details, full):
         season, number = episode["season"], episode["number"]
@@ -104,10 +125,10 @@ class WatchHistoryNotion(NotionHelper):
         ]})
         label = f"{title} S{season:02d}E{number:02d}"
         if row and not full and self._has_image(row):
-            return row["id"], label
+            return row["id"]
         details = get_details(season, number) or {}
         if row and not full and not details.get("still_url"):
-            return row["id"], label
+            return row["id"]
         raw = {
             "标题": details.get("title") or episode.get("title") or label,
             "季": season,
@@ -118,19 +139,39 @@ class WatchHistoryNotion(NotionHelper):
             "简介": details.get("overview"),
             "片长": details.get("runtime"),
         }
-        page_id = self._save(self.episode_id, row, raw, details.get("still_url"))
-        return page_id, label
+        return self._save(self.episode_id, row, raw, details.get("still_url"))["id"]
 
-    def save_play(self, play_id, watched_at, label, media_id, episode_id):
+    def save_play(self, play_id, watched_at, media_page, episode_id):
         properties = self._build_properties(self.history_id, None, {
-            "标题": label,
             "ID": play_id,
             "观看时间": watched_at,
-            "影视": media_id,
+            "影视": media_page["id"],
             "单集": episode_id,
         })
+        properties["标题"] = _title_property(_title_parts(media_page))
         self.get_date_relation(properties, pendulum.parse(watched_at).in_timezone("Asia/Shanghai"))
-        return self.create_page(self._parent(self.history_id, None), properties)["id"]
+        return self.create_page(
+            self._parent(self.history_id, None), properties, icon=_copyable_icon(media_page)
+        )["id"]
+
+    def update_play_display(self, row, media_page):
+        linked_ids = get_property_value((row.get("properties") or {}).get("影视")) or []
+        if len(linked_ids) != 1:
+            return False
+        if linked_ids[0] != media_page["id"]:
+            media_page = self.client.pages.retrieve(page_id=linked_ids[0])
+
+        title = _title_parts(media_page)
+        properties = {}
+        if "".join(title) != "".join(_title_parts(row)):
+            properties["标题"] = _title_property(title)
+        icon = _copyable_icon(media_page)
+        if icon == _copyable_icon(row):
+            icon = None
+        if not properties and not icon:
+            return False
+        self.update_page(row["id"], properties, icon=icon)
+        return True
 
 
 def sync_watch_history(sync, progress=None):
@@ -142,6 +183,7 @@ def sync_watch_history(sync, progress=None):
     plays.extend((item, "show") for item in sync.fetch_history("episodes", max_items=limit))
     plays.sort(key=lambda play: play[0].get("watched_at") or "", reverse=True)
     stats = {"total": len(plays), "created": 0, "existing": 0}
+    display_updates = 0
     media_pages = {}
     episode_pages = {}
     show_details_cache = {}
@@ -205,24 +247,23 @@ def sync_watch_history(sync, progress=None):
         existing_play = notion.find_play(play_id)
         if existing_play:
             stats["existing"] += 1
-            if not full:
-                media_key, (media_id, label) = ensure_media(media_type, media, ids)
-                if media_type == "show":
-                    ensure_episode(media_key, media_id, label, ids, episode)
-                continue
         item_id = f"history:{play_id}"
         if not existing_play and not policy.can_create("history", item_id):
             continue
-        media_key, (media_id, label) = ensure_media(media_type, media, ids)
+        media_key, media_page = ensure_media(media_type, media, ids)
+        media_title = "".join(_title_parts(media_page)) or media.get("title") or f"Trakt {ids['trakt']}"
         episode_id = None
         if media_type == "show":
-            episode_id, label = ensure_episode(media_key, media_id, label, ids, episode)
+            episode_id = ensure_episode(media_key, media_page["id"], media_title, ids, episode)
         if existing_play:
+            if notion.update_play_display(existing_play, media_page):
+                display_updates += 1
             continue
-        page_id = notion.save_play(play_id, watched_at, label, media_id, episode_id)
+        page_id = notion.save_play(play_id, watched_at, media_page, episode_id)
         policy.record_success("history", item_id, occurred_at=watched_at, heatmap_type="trakt", created=True)
         stats["created"] += 1
         if progress:
-            progress.add(label, page_id=page_id, status="已新增观看记录")
+            progress.add(media_title, page_id=page_id, status="已新增观看记录")
+    log(f"Trakt 观看记录标题与图标更新：{display_updates} 条。")
     log("Trakt 观看记录同步完成：读取 {total} 条，新增 {created} 条，已存在 {existing} 条。".format(**stats))
     return stats
